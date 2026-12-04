@@ -1,0 +1,836 @@
+---
+title: "**Climate-driven habitat suitability of *Carex ferruginea* in the Swiss Alps: comparing multiple models under present and future climate**"
+author: "Alexis Fornallaz"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  word_document:
+    fig_caption: true
+bibliography: references.bib
+---
+
+```{r setup, include=FALSE}
+# =============================================================================
+# 0. SETUP
+# -----------------------------------------------------------------------------
+# HOW TO USE THIS FILE
+#   1. Put this .Rmd, references.bib and the data folders in one directory
+#      (or change PATH below).
+#   2. Knit to Word. Every number quoted in the text is computed by the code
+#      (inline `r ...` expressions), so the text updates itself if you change
+#      a parameter.
+#   3. Set SHOW_CODE <- TRUE to print the figure/table code in the Word file.
+#      The analysis chunks (include = FALSE) are never printed; they are
+#      documented in this .Rmd only.
+# =============================================================================
+SHOW_CODE <- FALSE          # TRUE = show the plotting code in the knitted report
+PATH      <- "/Users/alexisfornallaz/Desktop/Biologie UNIL/Second year/Semester 1/SBSM/Project/Report/Analysis"
+                            # folder holding the data (edit if the .Rmd is elsewhere)
+
+# root.dir makes every relative path below start from PATH when knitting
+knitr::opts_knit$set(root.dir = normalizePath(PATH))
+knitr::opts_chunk$set(echo = SHOW_CODE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 200, fig.width = 7, fig.height = 4.5)
+```
+
+```{r params, include=FALSE}
+# =============================================================================
+# 1. USER PARAMETERS  (the only block you should need to edit)
+# =============================================================================
+# ---- data -------------------------------------------------------------------
+SPECIES_NAME <- "Carex ferruginea"
+SPECIES_FILE <- "Carex_Ferruginea.txt"    # tab-separated: x, y (EPSG:2056) and pres (0/1)
+CURRENT_DIR  <- "Covariate_CurrentTime"   # present-day 25 m rasters (.tif)
+FUTURE_DIR   <- "Covariates_Future"       # future climate rasters (RCP 4.5 / 8.5)
+INFO_FILE    <- "covariates-info.xls"     # catalogue of layers (category, description...)
+
+# ---- which predictors may enter the models ---------------------------------
+# Only climate exists for the future, so the SDM is climate-only
+PREDICTOR_GROUPS <- c("climatic")
+EXCLUDE_VARS     <- c("aspect_mean2m")    # circular variable, unusable in GLM/GAM
+
+# ---- statistical design -----------------------------------------------------
+SEED        <- 27     # makes every random step (split, folds, forests) reproducible
+TEST_FRAC   <- 0.20   # share of sites kept aside as independent hold-out test set
+K_FOLDS     <- 5      # k of the k-fold cross-validation
+N_REPEATS   <- 5      # number of repetitions of the k-fold CV (5 x 5 = 25 fits/model)
+CORR_CUTOFF <- 0.70   # |r| above which two predictors are considered redundant
+MAX_VARS    <- NULL   # NULL = rule "1 predictor per 10 training presences"
+MANUAL_VARS <- NULL   # e.g. c("bio9","bio3","bio15") to override automatic selection
+NTREE       <- 1000   # trees in the final random forests
+
+# ---- mapping ----------------------------------------------------------------
+MAP_BUFFER <- 5000    # meters added around the sampled sites to define the map extent
+MAP_AGG    <- 1       # aggregate rasters by this factor before mapping (4 = faster, 100 m)
+
+# ---- labels and colours reused everywhere -----------------------------------
+model_names <- c("GLM", "GAM", "RF")
+model_cols  <- c(GLM = "#007991", GAM = "#439A86", RF = "#D95F02", Ensemble = "#444444")
+metric_names <- c("AUC", "TSS", "Sensitivity", "Specificity", "Kappa", "Boyce", "Brier")
+```
+
+```{r packages, include=FALSE}
+# =============================================================================
+# 2. PACKAGES AND HELPER FUNCTIONS
+# =============================================================================
+pkgs <- c("terra", "gtools", "ggplot2", "gridExtra", "caret", "randomForest", "MASS",
+          "gam", "pROC", "ecospat", "viridis", "reshape2", "knitr", "readxl")
+new  <- pkgs[!(pkgs %in% installed.packages()[, "Package"])]
+if (length(new)) install.packages(new, dependencies = TRUE)
+invisible(lapply(pkgs, library, character.only = TRUE))
+if ("package:mgcv" %in% search()) detach("package:mgcv", character.only = TRUE)
+library(gam)
+
+# ---- helpers -----------------------------------------------------------------
+# right-hand side of a model formula, as text (used to report model structure)
+get_rhs <- function(m) trimws(sub("^.*~", "", paste(deparse(formula(m)), collapse = " ")))
+
+# which of the candidate predictors appear in a fitted model?
+vars_in <- function(m) vars[sapply(vars, function(v) grepl(paste0("\\b", v, "\\b"), get_rhs(m)))]
+
+# threshold maximising TSS (= sensitivity + specificity - 1).
+# Needed because with ~14 % prevalence a default 0.5 cut-off would miss most presences.
+best_thr <- function(obs, pred) {
+  th  <- seq(0.01, 0.99, by = 0.005)
+  tss <- sapply(th, function(t) { cls <- pred >= t; mean(cls[obs == 1]) + mean(!cls[obs == 0]) - 1 })
+  mean(th[tss == max(tss)])
+}
+
+# all evaluation metrics for one model on one dataset.
+#  - threshold-free discrimination: AUC, Boyce index
+#  - threshold-dependent discrimination: TSS, sensitivity, specificity, Kappa
+#  - calibration (are probabilities realistic?): Brier score
+get_metrics <- function(obs, pred, thr) {
+  roc_obj <- pROC::roc(obs, pred, levels = c(0, 1), direction = "<", quiet = TRUE)
+  cls <- as.integer(pred >= thr)
+  TP <- sum(cls == 1 & obs == 1); TN <- sum(cls == 0 & obs == 0)   # 2x2 confusion matrix
+  FP <- sum(cls == 1 & obs == 0); FN <- sum(cls == 0 & obs == 1)
+  n  <- length(obs)
+  po <- (TP + TN) / n                                              # observed agreement
+  pe <- ((TP + FP) * (TP + FN) + (TN + FN) * (TN + FP)) / n^2      # agreement by chance
+  sens <- TP / (TP + FN); spec <- TN / (TN + FP)
+  boyce <- tryCatch(suppressWarnings(ecospat.boyce(fit = pred, obs = pred[obs == 1], PEplot = FALSE)$cor),
+                    error = function(e) NA_real_)
+  c(AUC = as.numeric(pROC::auc(roc_obj)), TSS = sens + spec - 1,
+    Sensitivity = sens, Specificity = spec, Kappa = (po - pe) / (1 - pe),
+    Boyce = boyce, Brier = mean((pred - obs)^2))
+}
+
+# whole-word match of a layer name inside a file name ('bio1' must not match 'bio10')
+match_layer <- function(base, layers) {
+  hit <- layers[vapply(layers, function(l)
+    grepl(paste0("(^|[^A-Za-z0-9])", l, "([^A-Za-z0-9]|$)"), base, ignore.case = TRUE), logical(1))]
+  if (length(hit) == 0) NA_character_ else hit[which.max(nchar(hit))]
+}
+# fallback guess of a layer category if covariates-info.xls cannot be read
+guess_cat <- function(l)
+  ifelse(grepl("^bio[0-9]+$|^srad|^etp$|^gdd", l), "climatic",
+  ifelse(grepl("^[fhnr]$", l), "edaphic",
+  ifelse(grepl("aggr_|^distRiver$", l), "land use land cover", "topo")))
+
+fmt <- function(x, d = 2) formatC(x, format = "f", digits = d)   # number formatting for inline text
+```
+
+```{r data, include=FALSE}
+# =============================================================================
+# 3. DATA: species observations, present and future climate
+# =============================================================================
+# ---- 3.1 species table (x, y, presence/absence) ------------------------------
+sp_path <- c(SPECIES_FILE, file.path("Data for the report", SPECIES_FILE), file.path("data", SPECIES_FILE))
+sp_path <- sp_path[file.exists(sp_path)][1]
+if (is.na(sp_path)) stop("Cannot find ", SPECIES_FILE, " in ", getwd())
+sp <- read.table(sp_path, header = TRUE, sep = "\t", stringsAsFactors = FALSE)[, c("x", "y", "pres")]
+
+# ---- 3.2 catalogue of the layers --------------------------------------------
+cov_info <- tryCatch({
+  x <- as.data.frame(readxl::read_excel(INFO_FILE, sheet = 1))
+  names(x) <- tolower(trimws(names(x)))
+  x <- x[!is.na(x$layer) & !is.na(x$category), c("category", "layer", "focal", "description")]
+  x$layer <- trimws(x$layer); x$category <- trimws(x$category); x
+}, error = function(e) NULL)
+
+# ---- 3.3 present-day rasters -------------------------------------------------
+cur_files <- list.files(CURRENT_DIR, pattern = "\\.tif$", full.names = TRUE, ignore.case = TRUE)
+cur_base  <- tools::file_path_sans_ext(basename(cur_files))
+known     <- if (is.null(cov_info)) cur_base else cov_info$layer
+cur_layer <- vapply(cur_base, match_layer, character(1), layers = known, USE.NAMES = FALSE)
+ok <- !is.na(cur_layer) & !duplicated(cur_layer)         # drop unknown or duplicated files
+cur_files <- cur_files[ok]; cur_layer <- cur_layer[ok]
+
+layer_cat <- setNames(guess_cat(cur_layer), cur_layer)
+if (!is.null(cov_info)) {
+  m <- match(cur_layer, cov_info$layer)
+  layer_cat[!is.na(m)] <- cov_info$category[m[!is.na(m)]]
+}
+cur_cat <- tolower(layer_cat)
+
+# ---- 3.4 future rasters: which climatic layers exist, for which scenario? ------
+# The scenario label is whatever remains of the path/file name once the layer name is removed
+fut_tab <- NULL
+if (dir.exists(FUTURE_DIR)) {
+  ff <- list.files(FUTURE_DIR, pattern = "\\.tif$", recursive = TRUE, full.names = TRUE, ignore.case = TRUE)
+  if (length(ff) > 0) {
+    root   <- normalizePath(FUTURE_DIR, winslash = "/")
+    full   <- normalizePath(ff, winslash = "/")
+    reldir <- sub("^/", "", substring(dirname(full), nchar(root) + 1))
+    base   <- tools::file_path_sans_ext(basename(full))
+    lay    <- vapply(base, match_layer, character(1), layers = cur_layer[cur_cat == "climatic"], USE.NAMES = FALSE)
+    resid  <- unname(mapply(function(b, l) if (is.na(l)) b else sub(l, "", b, ignore.case = TRUE), base, lay))
+    scen   <- gsub("^_+|_+$", "", gsub("[^A-Za-z0-9]+", "_", paste(reldir, resid)))
+    scen[scen == ""] <- "future"
+    fut_tab <- data.frame(file = full, layer = lay, scenario = scen, stringsAsFactors = FALSE)
+    fut_tab <- fut_tab[!is.na(fut_tab$layer), ]
+  }
+}
+if (is.null(fut_tab) || nrow(fut_tab) == 0) stop("No usable future climate raster found in '", FUTURE_DIR, "'")
+scen_names <- sort(unique(fut_tab$scenario))
+scen_lab <- setNames(ifelse(grepl("45", scen_names), "RCP 4.5",
+                     ifelse(grepl("85", scen_names), "RCP 8.5", scen_names)), scen_names)
+# layers available in every scenario (a predictor without future twin cannot be projected)
+fut_common <- Reduce(intersect, lapply(scen_names, function(s) unique(fut_tab$layer[fut_tab$scenario == s])))
+
+# ---- 3.5 candidate predictor pool -------------------------------------------
+pool <- cur_layer[cur_cat %in% tolower(PREDICTOR_GROUPS) & !(cur_layer %in% EXCLUDE_VARS)]
+pool <- setdiff(pool, pool[cur_cat[match(pool, cur_layer)] == "climatic" & !(pool %in% fut_common)])
+pool <- mixedsort(pool)                                  # bio1, bio2, ... bio10 (natural order)
+covs <- rast(cur_files[match(pool, cur_layer)]); names(covs) <- pool
+all_vars <- pool
+
+# ---- 3.6 extract climate at the sampling sites -----------------------------
+env <- terra::extract(covs, as.matrix(sp[, c("x", "y")]))[, all_vars, drop = FALSE]
+full_dat <- data.frame(sp, env)
+n_before <- nrow(full_dat)
+full_dat <- full_dat[complete.cases(full_dat), ]         # sites outside the raster / with NA
+rownames(full_dat) <- NULL
+n_removed <- n_before - nrow(full_dat)
+
+n_sites <- nrow(full_dat); n_pres <- sum(full_dat$pres); n_abs <- n_sites - n_pres
+prev    <- mean(full_dat$pres)
+ext_km  <- round(c(diff(range(full_dat$x)), diff(range(full_dat$y))) / 1000)   # study extent in km
+```
+
+```{r split-select, include=FALSE}
+# =============================================================================
+# 4. TRAIN / TEST SPLIT AND PREDICTOR SELECTION
+# =============================================================================
+# ---- 4.1 stratified hold-out split (keeps the same prevalence in both sets) ------
+# The test set is never used for variable selection, tuning or threshold choice.
+set.seed(SEED)
+test_idx  <- caret::createDataPartition(full_dat$pres, p = TEST_FRAC, list = FALSE)[, 1]
+test_dat  <- full_dat[test_idx, ]
+train_dat <- full_dat[-test_idx, ]
+y_train_f <- factor(train_dat$pres, levels = c(0, 1))   # factor response needed by randomForest
+
+# ---- 4.2 how many predictors are affordable? --------------------------------
+# Rule of thumb: ~10 events (presences) per parameter to limit over-fitting
+max_vars <- if (is.null(MAX_VARS)) floor(sum(train_dat$pres) / 10) else MAX_VARS
+
+# ---- 4.3 step 1: multicollinearity -> correlation tree ---------------------------
+# Distance = 1 - |r|; cutting at 1 - CORR_CUTOFF groups variables with |r| > cut-off.
+# Predictor-predictor correlation ignores the response, so all sites can be used.
+cor_mat   <- cor(full_dat[, all_vars])
+cor_clust <- hclust(as.dist(1 - abs(cor_mat)))
+h_cut     <- 1 - CORR_CUTOFF
+clusters  <- cutree(cor_clust, h = h_cut)
+
+# ---- 4.4 step 2: one representative per cluster, ranked by univariate AIC -------
+# Univariate GLM (linear + quadratic term, to allow a hump-shaped response) on the training set
+uni_aic  <- sapply(all_vars, function(v)
+  AIC(glm(as.formula(sprintf("pres ~ %s + I(%s^2)", v, v)), data = train_dat, family = binomial)))
+null_aic <- AIC(glm(pres ~ 1, data = train_dat, family = binomial))
+
+cluster_tab <- data.frame(variable = all_vars, cluster = as.integer(clusters[all_vars]),
+                          AIC = round(uni_aic, 1), dAIC_vs_null = round(uni_aic - null_aic, 1), row.names = NULL)
+cluster_tab <- cluster_tab[order(cluster_tab$cluster, cluster_tab$AIC), ]
+
+# best variable of each cluster, then added from the best AIC downwards until max_vars
+rep_vars <- sapply(split(cluster_tab, cluster_tab$cluster), function(d) d$variable[which.min(d$AIC)])
+cand <- rep_vars[order(uni_aic[rep_vars])]
+kept <- character(0)
+for (v in cand) {
+  if (length(kept) >= max_vars) break
+  if (length(kept) == 0 || all(abs(cor_mat[v, kept]) < CORR_CUTOFF)) kept <- c(kept, v)
+}
+vars <- if (is.null(MANUAL_VARS)) kept else MANUAL_VARS   # Final predictor set
+
+# table summarising the clusters (printed in the Results)
+clust_tab <- do.call(rbind, lapply(split(cluster_tab, cluster_tab$cluster), function(d) {
+  best <- d$variable[which.min(d$AIC)]
+  data.frame(Cluster = d$cluster[1], N = nrow(d), Members = paste(d$variable, collapse = ", "),
+             Representative = best, dAIC_vs_null = d$dAIC_vs_null[which.min(d$AIC)],
+             Retained = ifelse(best %in% vars, "yes", "no"), row.names = NULL)
+}))
+```
+
+```{r models, include=FALSE}
+# =============================================================================
+# 5. CALIBRATION OF THE THREE ALGORITHMS (training set only)
+# =============================================================================
+# ---- 5.1 GLM: binomial, logit link, stepwise AIC over linear + quadratic terms ----
+glm_upper <- as.formula(paste("~", paste(c(vars, sprintf("I(%s^2)", vars)), collapse = " + ")))
+glm_null  <- glm(pres ~ 1, data = train_dat, family = binomial)
+glm_final <- stepAIC(glm_null, scope = list(lower = ~ 1, upper = glm_upper),
+                     direction = "both", trace = FALSE, k = 2)       # k = 2 -> classical AIC
+
+# ---- 5.2 GAM: each predictor can be absent / linear / smoothing spline (df = 4) ----
+gam_scope <- setNames(lapply(vars, function(v) as.formula(sprintf("~ 1 + %s + s(%s, 4)", v, v))), vars)
+gam_initial_formula <- as.formula(paste("pres ~", paste(vars, collapse = " + ")))
+gam_initial <- gam::gam(gam_initial_formula, data = train_dat, family = binomial)
+gam_final   <- gam::step.Gam(gam_initial, scope = gam_scope, direction = "both", trace = FALSE)
+
+# ---- 5.3 Random Forest: tune mtry and nodesize on the out-of-bag (OOB) AUC ----------
+# OOB predictions = internal validation (each tree is evaluated on the sites it did not see)
+set.seed(SEED)
+rf_grid <- expand.grid(mtry = seq_len(length(vars)), nodesize = c(1, 5, 10, 20))
+rf_grid$OOB_AUC <- NA_real_
+for (i in seq_len(nrow(rf_grid))) {
+  m <- randomForest(x = train_dat[, vars, drop = FALSE], y = y_train_f, ntree = 500,
+                    mtry = rf_grid$mtry[i], nodesize = rf_grid$nodesize[i])
+  rf_grid$OOB_AUC[i] <- as.numeric(pROC::auc(pROC::roc(train_dat$pres, m$votes[, "1"],
+                                                       levels = c(0, 1), direction = "<", quiet = TRUE)))
+}
+rf_best <- rf_grid[which.max(rf_grid$OOB_AUC), ]
+set.seed(SEED)
+rf_final <- randomForest(x = train_dat[, vars, drop = FALSE], y = y_train_f, ntree = NTREE,
+                         mtry = rf_best$mtry, nodesize = rf_best$nodesize, importance = TRUE)
+
+# ---- 5.4 goodness-of-fit (how well each model describes the data it was built on) ----
+# D2 = share of the null deviance explained (GLM/GAM); OOB error for the forest
+D2 <- c(GLM = 1 - glm_final$deviance / glm_final$null.deviance,
+        GAM = 1 - gam_final$deviance / gam_final$null.deviance)
+rf_oob <- rf_final$err.rate[NTREE, "OOB"]
+```
+
+```{r cv, include=FALSE}
+# =============================================================================
+# 6. REPEATED K-FOLD CROSS-VALIDATION ON THE TRAINING SET
+# =============================================================================
+# In every fold the whole variable selection (stepAIC / step.Gam) is redone on the
+# calibration part; otherwise the validation scores would be optimistic. Out-of-fold
+# predictions give (i) the validation metrics, (ii) the TSS thresholds and
+# (iii) the uncertainty ribbon of the response curves.
+# NB: the loop is written at top level on purpose (stepAIC re-fits models by looking
+# up the data in the workspace).
+
+# grid used for the response curves: one predictor varies, the others stay at their median
+n_grid <- 100
+med <- sapply(train_dat[, vars, drop = FALSE], median)
+curve_grid <- do.call(rbind, lapply(vars, function(v) {
+  g <- as.data.frame(matrix(rep(med, each = n_grid), nrow = n_grid, dimnames = list(NULL, vars)))
+  g[[v]] <- seq(min(train_dat[[v]]), max(train_dat[[v]]), length.out = n_grid)
+  g$focal <- v; g$x <- g[[v]]; g
+}))
+
+# optimum of the GLM response along the first (most important) predictor, quoted in the Results
+p_opt     <- predict(glm_final, newdata = curve_grid[curve_grid$focal == vars[1], vars, drop = FALSE], type = "response")
+curve_opt <- curve_grid$x[curve_grid$focal == vars[1]][which.max(p_opt)]
+
+set.seed(SEED)
+cv_folds <- caret::createMultiFolds(y_train_f, k = K_FOLDS, times = N_REPEATS)   # stratified
+n_folds  <- length(cv_folds)
+oof_list <- vector("list", n_folds)
+curve_store <- lapply(setNames(model_names, model_names), function(m) matrix(NA_real_, nrow(curve_grid), n_folds))
+
+for (f in seq_len(n_folds)) {
+  calib    <- train_dat[cv_folds[[f]], ]                                         # calibration part
+  valid_id <- setdiff(seq_len(nrow(train_dat)), cv_folds[[f]])
+  valid    <- train_dat[valid_id, ]                                              # validation part
+
+  # GLM (selection redone; falls back to the null model if the search fails)
+  glm0  <- glm(pres ~ 1, data = calib, family = binomial, control = glm.control(maxit = 100))
+  glm_f <- tryCatch(suppressWarnings(stepAIC(glm0, scope = list(lower = ~ 1, upper = glm_upper),
+                                             direction = "both", trace = FALSE, k = 2)),
+                    error = function(e) glm0)
+  # GAM (selection redone; falls back to the all-linear model if the search fails)
+  gam0  <- gam::gam(gam_initial_formula, data = calib, family = binomial)
+  gam_f <- tryCatch(suppressWarnings(gam::step.Gam(gam0, scope = gam_scope, direction = "both", trace = FALSE)),
+                    error = function(e) NULL)
+  if (!inherits(gam_f, "Gam")) gam_f <- gam0
+  # RF (hyper-parameters tuned once on the full training set)
+  rf_f <- randomForest(x = calib[, vars, drop = FALSE], y = factor(calib$pres, levels = c(0, 1)),
+                       ntree = 500, mtry = rf_best$mtry, nodesize = rf_best$nodesize)
+
+  # out-of-fold predictions
+  oof_list[[f]] <- data.frame(
+    fold = names(cv_folds)[f], id = valid_id, obs = valid$pres,
+    GLM = as.numeric(predict(glm_f, newdata = valid, type = "response")),
+    GAM = as.numeric(predict(gam_f, newdata = valid, type = "response")),
+    RF  = as.numeric(predict(rf_f, newdata = valid[, vars, drop = FALSE], type = "prob")[, "1"]))
+  # response curves of this fold
+  g <- curve_grid[, vars, drop = FALSE]
+  curve_store$GLM[, f] <- as.numeric(predict(glm_f, newdata = g, type = "response"))
+  curve_store$GAM[, f] <- as.numeric(predict(gam_f, newdata = g, type = "response"))
+  curve_store$RF[, f]  <- as.numeric(predict(rf_f,  newdata = g, type = "prob")[, "1"])
+}
+oof <- do.call(rbind, oof_list)
+
+# one threshold per model = maximises TSS on the pooled validation predictions
+# (kept fixed afterwards: the test set is not used to choose it)
+thr <- sapply(model_names, function(m) best_thr(oof$obs, oof[[m]]))
+
+# validation metrics per fold, then mean +/- SD
+cv_metrics <- do.call(rbind, lapply(split(oof, oof$fold), function(d)
+  do.call(rbind, lapply(model_names, function(m)
+    data.frame(fold = d$fold[1], Model = m, t(get_metrics(d$obs, d[[m]], thr[m])), row.names = NULL)))))
+cv_summary <- do.call(rbind, lapply(model_names, function(m) {
+  d <- cv_metrics[cv_metrics$Model == m, metric_names]
+  data.frame(Model = m, t(setNames(sprintf("%.2f +/- %.2f", colMeans(d, na.rm = TRUE),
+                                           apply(d, 2, sd, na.rm = TRUE)), metric_names)))
+}))
+cvm <- aggregate(cv_metrics[, metric_names], by = list(Model = cv_metrics$Model), FUN = function(x) mean(x, na.rm = TRUE))
+rownames(cvm) <- cvm$Model
+```
+
+```{r test, include=FALSE}
+# =============================================================================
+# 7. FINAL EVALUATION ON THE HOLD-OUT TEST SET (+ ENSEMBLE)
+# =============================================================================
+# predictions of the training-set models on a given dataset
+pred_of <- function(dat) data.frame(
+  obs = dat$pres,
+  GLM = as.numeric(predict(glm_final, newdata = dat, type = "response")),
+  GAM = as.numeric(predict(gam_final, newdata = dat, type = "response")),
+  RF  = as.numeric(predict(rf_final, newdata = dat[, vars, drop = FALSE], type = "prob")[, "1"]))
+pred_train <- pred_of(train_dat)   # "apparent" performance (fit)
+pred_test  <- pred_of(test_dat)    # independent performance
+
+# ENSEMBLE = unweighted mean of the three probabilities; its threshold maximises TSS on
+# the mean of the out-of-fold predictions (again without touching the test set)
+ens_thr <- best_thr(oof$obs, rowMeans(oof[, model_names]))
+pred_test$Ensemble <- rowMeans(pred_test[, model_names])
+all_names <- c(model_names, "Ensemble")
+thr_all   <- c(thr, Ensemble = ens_thr)
+
+# metrics on training (fit) and test sets
+mk_metrics <- function(pred_df, stage, nms) do.call(rbind, lapply(nms, function(m)
+  data.frame(Model = m, Stage = stage, t(get_metrics(pred_df$obs, pred_df[[m]], thr_all[m])), row.names = NULL)))
+metrics_ts <- rbind(mk_metrics(pred_train, "Training (apparent)", model_names),
+                    mk_metrics(pred_test,  "Test (hold-out)",    model_names))
+trn <- metrics_ts[metrics_ts$Stage == "Training (apparent)", ]; rownames(trn) <- trn$Model
+tst <- metrics_ts[metrics_ts$Stage == "Test (hold-out)", ];     rownames(tst) <- tst$Model
+
+# test AUC with 95 % DeLong confidence interval, ROC curves, paired DeLong tests
+roc_test <- lapply(setNames(all_names, all_names), function(m)
+  pROC::roc(pred_test$obs, pred_test[[m]], levels = c(0, 1), direction = "<", quiet = TRUE))
+auc_ci <- do.call(rbind, lapply(all_names, function(m) {
+  ci <- as.numeric(pROC::ci.auc(roc_test[[m]], method = "delong"))
+  data.frame(Model = m, AUC = ci[2], CI_low = ci[1], CI_high = ci[3])
+}))
+rownames(auc_ci) <- auc_ci$Model
+roc_tests <- do.call(rbind, lapply(combn(model_names, 2, simplify = FALSE), function(p) {
+  tt <- pROC::roc.test(roc_test[[p[1]]], roc_test[[p[2]]], paired = TRUE, method = "delong")
+  data.frame(Comparison = paste(p, collapse = " vs "), p_value = tt$p.value)
+}))
+rownames(roc_tests) <- roc_tests$Comparison
+
+# full test table (incl. ensemble) and confusion matrix counts
+test_tab <- do.call(rbind, lapply(all_names, function(m)
+  data.frame(Model = m, Threshold = thr_all[m], t(get_metrics(pred_test$obs, pred_test[[m]], thr_all[m])), row.names = NULL)))
+rownames(test_tab) <- test_tab$Model
+conf <- sapply(all_names, function(m) { cls <- pred_test[[m]] >= thr_all[m]
+  c(TP = sum(cls & pred_test$obs == 1), FP = sum(cls & pred_test$obs == 0),
+    FN = sum(!cls & pred_test$obs == 1), TN = sum(!cls & pred_test$obs == 0)) })
+```
+
+```{r maps, include=FALSE}
+# =============================================================================
+# 8. PRESENT-DAY MAPS (final models refitted on ALL sites)
+# =============================================================================
+# Once the models have been compared, all data are used for the best possible final model
+# (same terms and hyper-parameters as selected above).
+glm_all <- glm(formula(glm_final), data = full_dat, family = binomial)
+gam_all <- gam::gam(as.formula(paste("pres ~", get_rhs(gam_final))), data = full_dat, family = binomial)
+set.seed(SEED)
+rf_all  <- randomForest(x = full_dat[, vars, drop = FALSE], y = factor(full_dat$pres, levels = c(0, 1)),
+                        ntree = NTREE, mtry = rf_best$mtry, nodesize = rf_best$nodesize)
+
+# map extent = sampled sites + buffer (avoids predicting far from the sampled conditions)
+sites_vect   <- terra::vect(full_dat, geom = c("x", "y"), crs = "EPSG:2056")
+sites_buffer <- terra::project(terra::buffer(sites_vect, width = MAP_BUFFER), terra::crs(covs))
+map_ext <- terra::ext(sites_buffer)
+env_map <- terra::crop(covs[[vars]], map_ext)
+if (MAP_AGG > 1) env_map <- aggregate(env_map, fact = MAP_AGG, fun = "mean", na.rm = TRUE)
+
+# continuous maps = probability of occurrence
+maps_cont <- c(terra::predict(env_map, glm_all, type = "response", na.rm = TRUE),
+               terra::predict(env_map, gam_all, type = "response", na.rm = TRUE),
+               terra::predict(env_map, rf_all,  type = "prob", index = 2, na.rm = TRUE))
+names(maps_cont) <- model_names
+
+# binary maps = presence if probability >= the model's max-TSS threshold
+maps_bin <- rast(lapply(model_names, function(m) ifel(maps_cont[[m]] >= thr[m], 1, 0)))
+names(maps_bin) <- model_names
+
+# ensemble (mean of the 3 probabilities) and disagreement between models (SD)
+ens_mean <- mean(maps_cont)
+ens_sd   <- app(maps_cont, fun = sd)
+map_cor  <- cor(terra::values(maps_cont), use = "complete.obs")   # similarity between model maps
+
+pct <- function(r) round(100 * as.numeric(unlist(global(r, "mean", na.rm = TRUE))), 1)  # % of cells
+suit_now <- setNames(pct(maps_bin), model_names)                                         # % suitable now
+pres_xy <- as.matrix(full_dat[full_dat$pres == 1, c("x", "y")])
+abs_xy  <- as.matrix(full_dat[full_dat$pres == 0, c("x", "y")])
+```
+
+```{r future, include=FALSE}
+# =============================================================================
+# 9. PROJECTION TO FUTURE CLIMATE (RCP 4.5 and RCP 8.5)
+# =============================================================================
+# Build the future predictor stack of one scenario, aligned with the present-day grid.
+make_env_fut <- function(scen) {
+  tab <- fut_tab[fut_tab$scenario == scen & fut_tab$layer %in% vars, ]
+  tab <- tab[!duplicated(tab$layer), ]
+  rfut <- rast(tab$file); names(rfut) <- tab$layer
+  if (!same.crs(rfut, env_map)) rfut <- project(rfut, env_map, method = "bilinear")
+  rfut <- crop(rfut, map_ext)
+  if (!isTRUE(compareGeom(rfut, env_map, stopOnError = FALSE))) rfut <- resample(rfut, env_map, method = "bilinear")
+  rfut[[vars]]
+}
+
+rng <- sapply(full_dat[, vars, drop = FALSE], range)   # climatic range covered by the sampled sites
+fut_cont <- list(); extrap <- numeric(0)
+for (s in scen_names) {
+  e <- make_env_fut(s)
+  m <- c(terra::predict(e, glm_all, type = "response", na.rm = TRUE),
+         terra::predict(e, gam_all, type = "response", na.rm = TRUE),
+         terra::predict(e, rf_all,  type = "prob", index = 2, na.rm = TRUE))
+  names(m) <- model_names
+  fut_cont[[s]] <- m
+  # % of cells where at least one predictor lies OUTSIDE the sampled range = extrapolation
+  out <- rast(lapply(vars, function(v) e[[v]] < rng[1, v] | e[[v]] > rng[2, v]))
+  extrap[s] <- 100 * as.numeric(unlist(global(max(out), "mean", na.rm = TRUE)))
+}
+
+# Present vs future with the SAME thresholds, so differences come from climate only.
+# Cell code = 2 * future + present -> 0 never suitable, 1 LOSS, 2 GAIN, 3 STABLE
+now_bin <- c(maps_bin, ens_mean >= ens_thr); names(now_bin) <- all_names
+chg_tab <- do.call(rbind, lapply(scen_names, function(s) {
+  fut_bin <- c(rast(lapply(model_names, function(m) fut_cont[[s]][[m]] >= thr[m])),
+               mean(fut_cont[[s]]) >= ens_thr)
+  names(fut_bin) <- all_names
+  do.call(rbind, lapply(all_names, function(m) {
+    code <- 2 * fut_bin[[m]] + now_bin[[m]]
+    loss <- pct(code == 1); gain <- pct(code == 2); stable <- pct(code == 3)
+    data.frame(Scenario = unname(scen_lab[s]), Model = m,
+               Suitable_now = pct(now_bin[[m]]), Suitable_future = pct(fut_bin[[m]]),
+               Loss = loss, Gain = gain, Stable = stable,
+               Net_change = round(100 * (gain - loss) / (stable + loss), 1))   # relative to present area
+  }))
+}))
+names(extrap) <- scen_lab[names(extrap)]   # label by RCP for the text
+chg <- function(s, m, col) chg_tab[chg_tab$Scenario == s & chg_tab$Model == m, col]   # quick lookup for the text
+```
+
+```{r text-helpers, include=FALSE}
+# Objects used only in the narrative below (so the text follows the results)
+dropped_all <- setdiff(vars, union(vars_in(glm_final), vars_in(gam_final)))   # predictors dropped by both GLM and GAM
+sig_txt     <- function(p) ifelse(p < 0.05, "significant", "not significant")  # wording of a p-value at the 5 % level
+```
+
+# **1. Introduction**
+
+## **1.1 Context**
+
+Mountain plants are amongst the organisms most exposed to climate change. Alpine and subalpine species live at one of the edges of plant life, where temperature, snow cover and the reduced length of the growing season vastly affect their distribution [@engler2011climate]. Climate-based projections suggest that a massive share of the European mountain flora will lose suitable habitats throughout the 21st century as they are currently pushed upslope [@engler2011climate]. Since the surface available above the treeline shrinks significantly with elevation, upslope migration cannot compensate for global warming indeterminately.
+
+*Carex ferruginea* Scop. is a perennial, tussock-forming sedge (Cyperaceae) of the European mountain grasslands, typical of subalpine to alpine meadows. As a cold-adapted grassland species, its distribution is expected to be influenced by temperature and precipitation-related gradients, which makes it a noteworthy model species for probing how mountain grassland plants may react to climate change [@infoflora2026].
+
+Species distribution models (SDMs) relate field observations to environmental predictors to depict the realised niche of a species and to predict suitable habitat in space and time [@guisan2000predictive]. SDMs are extensively used in conservation planning [@guisan2013predicting], but different statistical algorithms can offer quite diverse maps, chiefly when projected to novel climates [@elith2006novel]. Comparing multiple algorithms and combining them in an ensemble model is therefore a recommended practice [@araujo2007ensemble].
+
+## **1.2 Objectives and hypotheses**
+
+This study uses presence/absence data of *Carex ferruginea* Scop. [@infoflora2026] and climatic predictors to (i) identify the climatic variables that best describe its distribution [@guisan2000predictive], (ii) compare three algorithms of increasing flexibility (Generalized Linear Models [GLM], Generalized Additive Models [GAM], and Random Forest [RF]) and their ensemble [@guisan2000predictive; @elith2006novel; @araujo2007ensemble; @breiman2001random], and (iii) project habitat suitability to the end of the century under two different emission scenarios (RCP 4.5 and RCP 8.5) [@moss2010next; @engler2011climate]. We test three hypotheses:
+
+-   **H1 - Temperature drives the distribution:** *C. ferruginea* is a cold-adapted alpine species (*Caricion ferruginae* meadows) [@infoflora2026], so its occurrence should be explained better by climate than by pure chance [@guisan2000predictive; @engler2011climate; @infoflora2026], mainly through a temperature variable. We expect that a temperature variable is selected and shows a unimodal (hump-shaped) response [@guisan2000predictive; @thuiller2004effects]; test AUC \> 0.7 [@elith2006novel; @allouche2006assessing; @engler2011climate].
+-   **H2 - Simple models transfer better than flexible ones:** With few presences, flexible algorithms fit noise (bias–variance trade-off) and tend to over-fit [@peduzzi1996simulation; @dormann2013collinearity; @roberts2017cross]. We expect that the random Forest will be almost perfect on the training data but not necessarily better than GLM and GAM on independent data [@dormann2013collinearity; @elith2006novel]; GAM and GLM will perform similarly because the response is smooth [@guisan2000predictive; @dormann2013collinearity].
+-   **H3 - Warming reduces suitable habitat, more strongly under RCP 8.5:** If temperature is the main control and the species can only move upslope, suitable area should shrink, and more so under the scenario with higher emissions [@engler2011climate; @moss2010next]. We expect a loss of suitable area under both scenarios, larger or total under RCP 8.5 [@engler2011climate], and larger disagreement between algorithms where future climate leaves the sampled range [@thuiller2004effects; @araujo2007ensemble; @dormann2013collinearity].
+
+# **2. Materials and methods**
+
+All analyses were run in R. All settings are defined in one parameter block of the R Markdown file and every random step uses the seed `r SEED`, so the whole report is reproducible. This document's code and the data will be made available in a Github repository at the end of the document.
+
+## **2.1 Study area and species data**
+
+The data set contains `r n_before` randomly stratified vegetation plots surveyed in the Swiss Alps in the "Vaudoise" part, in a window of about `r ext_km[1]` × `r ext_km[2]` km (coordinates in CH1903+/LV95, EPSG:2056, the same coordinate system as the climate maps). Each plot is recorded as presence (1) or absence (0) of *`r SPECIES_NAME`*. `r n_removed` plots without climate information (outside the raster extent) were removed, leaving `r n_sites` plots: `r n_pres` presences and `r n_abs` absences (prevalence `r fmt(prev, 3)`). Such an imbalance means that overall accuracy is uninformative and that a default threshold of 0.5 is inappropriate; the evaluation metrics and the threshold were chosen accordingly (Section 2.5).
+
+The sites were split once, with stratification on presence/absence, into a training set (`r 100 * (1 - TEST_FRAC)` %, n = `r nrow(train_dat)`, `r sum(train_dat$pres)` presences) used for all selection, calibration and cross-validation steps, and an independent hold-out test set (`r 100 * TEST_FRAC` %, n = `r nrow(test_dat)`, `r sum(test_dat$pres)` presences) used only for the final comparison (Figure 1).
+
+```{r fig-sites, echo=SHOW_CODE, fig.cap="**Figure 1:** Sampling sites of Carex ferruginea (coordinates in metres, CH1903+/LV95). Large red symbols are presences and small grey symbols are absences. Circles are the training sites (used for variable selection, calibration and cross-validation); triangles are the hold-out test sites (20 %, used only once, for the final evaluation). The split is random stratified, so the prevalence is similar in both sets.", fig.height=4.2}
+plot_df <- rbind(cbind(train_dat[, c("x", "y", "pres")], Set = "Training"),
+                 cbind(test_dat[,  c("x", "y", "pres")], Set = "Test"))
+plot_df$Observation <- factor(plot_df$pres, labels = c("Absence", "Presence"))
+ggplot(plot_df, aes(x, y, colour = Observation, shape = Set, size = Observation)) +
+  geom_point(alpha = 0.8) +
+  scale_colour_manual(values = c(Absence = "grey60", Presence = "#B2182B")) +
+  scale_size_manual(values = c(Absence = 1.3, Presence = 2.4)) +
+  coord_equal() + theme_bw() + labs(x = "X (m)", y = "Y (m)")
+```
+
+## **2.2 Environmental predictors**
+
+The predictors are 25 m-resolution climate layers: 19 bioclimatic layers (bio1–bio19), potential evapotranspiration (etp) and growing degree-days above 3 °C (gdd3) [@guisan2000predictive; @engler2011climate]. Summer solar radiation was not used because it has no future counterpart [@engler2011climate; @moss2010next]. Only climatic variables were considered because future scenarios exist for climate only, so a climate-only model can be projected without assuming that other variables stay constant [@thuiller2004effects; @engler2011climate; @moss2010next]. This gives `r length(all_vars)` candidate predictors. Present-day layers describe current climate; future layers are described in Section 2.6.
+
+## **2.3 Predictor selection**
+
+Selection followed two steps, using the training set only:
+
+1.  **Multicollinearity:** The `r length(all_vars)` candidates were clustered with 1 − \|r\| as a distance (Pearson correlation). Variables linked at \|r\| \> `r CORR_CUTOFF` were considered redundant [@dormann2013collinearity], giving `r length(unique(clusters))` clusters.
+2.  **One representative per cluster:** Within each cluster, we kept the variable with the lowest AIC in a univariate GLM with a linear and a quadratic term, because ecological responses are generally hump-shaped [@guisan2000predictive]. Representatives were added in order of AIC as long as they stayed below the correlation cut-off with those already kept [@dormann2013collinearity].
+
+Because the training set has `r sum(train_dat$pres)` presences, we applied the rule of one predictor per ten events [@peduzzi1996simulation], i.e. at most `r max_vars` predictors, to limit over-fitting [@guisan2000predictive; @peduzzi1996simulation]. The final set contains `r length(vars)` predictors: `r paste(vars, collapse = ", ")`.
+
+The automatic choice was checked against the definition of the variables for ecological sense [@dormann2013collinearity]. Isothermality (bio3) is calculated from the diurnal range (bio2) and the annual temperature range (bio7), and bio7 is itself the difference between bio5 and bio6. These derived or component variables are therefore redundant with bio3 and harder to interpret, so keeping bio3 is preferable to keeping bio2, bio5, bio6 or bio7 [@dormann2013collinearity]. Among the many correlated temperature and precipitation variables, bio9 (mean temperature of the driest quarter, which in the Alps typically corresponds to the cold season) is a simple and easily interpreted temperature measure [@engler2011climate]; selecting it avoids adding several variables that all describe temperature [@dormann2013collinearity]. Bio15 (precipitation seasonality) is the only variable of its cluster, so there was no alternative within the cluster.
+
+## **2.4 Modelling algorithms**
+
+We used three algorithms placed at different points of the flexibility spectrum, which allows testing the bias–variance trade-off (H2) [@guisan2000predictive; @elith2006novel; @dormann2013collinearity; @breiman2001random]. Models were fitted with the presence/absence response, so the output is a probability of occurrence [@guisan2000predictive; @allouche2006assessing; @peduzzi1996simulation].
+
+```{r tab-algos, echo=SHOW_CODE}
+algo_tab <- data.frame(
+  Algorithm = c("GLM", "GAM", "Random Forest"),
+  Why = c("Parametric, simple, interpretable; the quadratic term allows a hump-shaped niche",
+          "Semi-parametric; the shape of the response is estimated from the data, so it can be asymmetric",
+          "Non-parametric machine learning; fits non-linearities and interactions automatically [@breiman2001random]"),
+  Settings = c(sprintf("Binomial family, logit link; stepwise AIC (both directions, MASS::stepAIC) among linear and quadratic terms of the %d predictors; no interactions",
+                       length(vars)),
+               "Binomial family; gam::step.Gam; each predictor absent, linear or smoothing spline with 4 degrees of freedom, chosen by AIC",
+               sprintf("randomForest package, classification; %d trees; mtry and nodesize tuned on the OOB AUC over mtry = 1-%d and nodesize = 1, 5, 10, 20; selected mtry = %d, nodesize = %d; probability = share of tree votes",
+                       NTREE, length(vars), rf_best$mtry, rf_best$nodesize)))
+kable(algo_tab, caption = "**Table 1:** Algorithms, rationale and settings.")
+```
+
+The GLM and GAM therefore perform a second, model-specific selection among the retained predictors. Random Forest has no likelihood and therefore no AIC, so it used all retained predictors.
+
+## **2.5 Model evaluation**
+
+Fit was assessed on the training data with the explained deviance D² (GLM, GAM; 1 − residual deviance / null deviance) [@guisan2000predictive], the out-of-bag error (Random Forest) [@breiman2001random] and the apparent (training) metrics below [@guisan2000predictive].
+
+Furthermore, predictive performance was estimated with a stratified `r K_FOLDS`-fold cross-validation repeated `r N_REPEATS` times on the training set (`r n_folds` calibration/validation splits per algorithm) [@guisan2000predictive; @roberts2017cross]. The complete variable selection (stepAIC, step.Gam) was repeated in every fold, so that the validation sites never influenced the selection [@roberts2017cross].
+
+Because prevalence is low, we used several complementary metrics [@allouche2006assessing]:
+
+-   **AUC:** threshold-independent, read on the usual scale (0.5–0.7 poor, 0.7–0.9 useful, \> 0.9 good) [@guisan2000predictive; @elith2006novel; @allouche2006assessing], with a 95 % DeLong confidence interval and paired DeLong tests on the test set;
+-   **TSS:** (sensitivity + specificity − 1), which is less sensitive to prevalence than Kappa, reported with sensitivity, specificity and Kappa [@allouche2006assessing];
+-   **Boyce index:** which measures whether predicted probabilities increase with the observed frequency of presences;
+-   **Brier score:** (mean squared error of the probabilities; lower is better), which measures calibration.
+
+To convert probabilities into presence/absence, the threshold of each algorithm was set to the value maximising TSS on the pooled out-of-fold predictions and then kept fixed for the test set and the maps, so the test set was never used to tune anything [@guisan2000predictive; @allouche2006assessing; @roberts2017cross].
+
+Finally, the models fitted on the whole training set were evaluated once on the hold-out test set [@guisan2000predictive; @elith2006novel; @roberts2017cross]. Comparing training, cross-validation and test performance reveals over-fitting [@dormann2013collinearity; @roberts2017cross].
+
+## **2.6 Projections, binarisation and ensemble**
+
+After the comparison, the three models were refitted on all sites (same terms and hyper-parameters) and projected onto the study area, defined as the sampled sites plus a `r MAP_BUFFER / 1000` km buffer to avoid predicting far from the sampled conditions [@guisan2000predictive; @thuiller2004effects].
+
+Future climate layers describe the period 2070–2099 under two Representative Concentration Pathways [@moss2010next; @engler2011climate]: RCP 4.5, in which emissions are reduced by climate policies, and RCP 8.5, in which emissions are not reduced [@moss2010next; @engler2011climate]. According to the data catalogue, each scenario is the mean of four regional climate models of the EURO-CORDEX ensemble [@moss2010next; @engler2011climate]. Future layers were aligned with the present-day grid and the same fitted models were applied (a projection, which assumes that the species keeps the same climatic niche) [@thuiller2004effects; @engler2011climate]. To flag extrapolation, we computed the share of map cells where at least one predictor is outside the range covered by the sampled sites [@thuiller2004effects; @dormann2013collinearity].
+
+Then, probability maps were converted into presence/absence maps using the max-TSS threshold of each algorithm (Section 2.5), the same in the present and the future [@allouche2006assessing; @engler2011climate]. Combining present and future binary maps gives four classes: never suitable, loss, gain and stable. The net change is (gain − loss) divided by the present suitable area [@engler2011climate].
+
+As a last model we made an ensemble, which is the unweighted mean of the GLM, GAM and RF probabilities [@araujo2007ensemble; @elith2006novel]. It was thresholded at the TSS-maximising value of the mean of the out-of-fold predictions (`r fmt(ens_thr, 3)`) and evaluated like the single models [@allouche2006assessing; @araujo2007ensemble]. The standard deviation across the three probability maps was used as a measure of between-model uncertainty [@araujo2007ensemble; @engler2011climate].
+
+# **3. Results**
+
+## **3.1 Predictor selection**
+
+The `r length(all_vars)` candidate predictors formed `r length(unique(clusters))` clusters at \|r\| \> `r CORR_CUTOFF` (Figure 2, Table 2). Cluster 1 grouped most temperature and precipitation variables, cluster 2 the temperature-range variables (bio2, bio3, bio7) and cluster 3 contained bio15 alone. The representatives were `r paste(vars, collapse = ", ")` and their pairwise correlations were all below `r fmt(max(abs(cor(full_dat[, vars])[upper.tri(diag(length(vars)))])), 2)`, so the final set is not collinear. Bio9 has by far the strongest univariate signal (ΔAIC vs the null model = `r clust_tab$dAIC_vs_null[clust_tab$Representative == "bio9"]`), whereas bio3 (`r clust_tab$dAIC_vs_null[clust_tab$Representative == "bio3"]`) carries much less information and bio15 (`r clust_tab$dAIC_vs_null[clust_tab$Representative == "bio15"]`) carries none (a positive dAIC means a worse fit than the null model). Figure 3 shows how the three predictors are distributed at presence and absence sites.
+
+```{r fig-tree, echo=SHOW_CODE, fig.cap="**Figure 2:** Correlation tree of the candidate climatic predictors (distance = 1 - |Pearson r|). The dashed red line is the cut-off (|r| = 0.70): variables joined below it are redundant. Blue rectangles delimit the resulting clusters, from each of which the variable with the lowest univariate AIC was kept as representative.", fig.height=4.5}
+par(mar = c(1, 4, 2, 1))
+plot(cor_clust, main = "", ylab = "Height = 1 - |r|", xlab = "", sub = "")
+abline(h = h_cut, lty = 2, col = "red", lwd = 2)
+rect.hclust(cor_clust, h = h_cut, border = "steelblue")
+```
+
+```{r tab-clusters, echo=SHOW_CODE}
+kable(clust_tab, row.names = FALSE,
+      caption = "**Table 2:** Correlation clusters (|r| > 0.70), their members, the representative with the lowest univariate AIC and its AIC difference against the null model (more negative = more informative). Representatives are then added to the final set in order of AIC.")
+```
+
+```{r fig-dist, echo=SHOW_CODE, fig.cap="**Figure 3:** Distribution of the three retained predictors at sites where Carex ferruginea is present (red) and absent (grey), all sites. The more the red curve is shifted or narrower than the grey curve, the more the predictor discriminates presences from absences. Bio9 = mean temperature of the driest quarter, bio3 = isothermality, bio15 = precipitation seasonality (layer units).", fig.height=3.6}
+dd <- melt(full_dat[, c("pres", vars)], id.vars = "pres")
+dd$pres <- factor(dd$pres, labels = c("Absence", "Presence"))
+ggplot(dd, aes(value, fill = pres, colour = pres)) +
+  geom_density(alpha = 0.35) +
+  scale_fill_manual(values = c(Absence = "grey60", Presence = "#B2182B"), name = NULL) +
+  scale_colour_manual(values = c(Absence = "grey40", Presence = "#B2182B"), name = NULL) +
+  facet_wrap(~variable, scales = "free", nrow = 1) + theme_bw() + labs(x = "Predictor value", y = "Density")
+```
+
+## **3.2 Model fit and performance**
+
+The final GLM retained `r paste(vars_in(glm_final), collapse = ", ")` (linear and quadratic terms) and the GAM retained a smooth term for `r paste(vars_in(gam_final), collapse = ", ")`; `r paste(dropped_all, collapse = " and ")` were dropped by AIC. The GLM and GAM explain a modest share of the deviance (D² = `r fmt(D2["GLM"])` and `r fmt(D2["GAM"])`) and reach an apparent AUC of `r fmt(trn["GLM", "AUC"])` and `r fmt(trn["GAM", "AUC"])` respectively. The Random Forest has an OOB error of `r fmt(100 * rf_oob, 1)` % but misclassifies `r fmt(100 * rf_final$confusion["1", "class.error"], 0)` % of the presences at the default 50 % vote threshold, and its training AUC is `r fmt(trn["RF", "AUC"])`, i.e. it memorises the training data (Table 3).
+
+```{r tab-fit, echo=SHOW_CODE}
+fit_tab <- data.frame(
+  Model = model_names,
+  Terms = c(get_rhs(glm_final), get_rhs(gam_final), paste(vars, collapse = ", ")),
+  Fit = c(sprintf("D2 = %.2f", D2["GLM"]), sprintf("D2 = %.2f", D2["GAM"]), sprintf("OOB error = %.1f %%", 100 * rf_oob)),
+  AUC_train = round(trn$AUC, 2), TSS_train = round(trn$TSS, 2))
+kable(fit_tab, row.names = FALSE,
+      caption = "**Table 3:** Final model structure and fit on the training set (apparent performance, threshold = max-TSS from cross-validation). D2 = explained deviance; OOB = out-of-bag.")
+```
+
+On the validation folds, the GLM and GAM had a mean AUC of `r fmt(cvm["GLM", "AUC"])` and `r fmt(cvm["GAM", "AUC"])`, against `r fmt(cvm["RF", "AUC"])` for the Random Forest (Table 4, Figure 4). On the independent test set the GLM and GAM reached an AUC of `r fmt(auc_ci["GLM", "AUC"])` (95 % CI `r fmt(auc_ci["GLM", "CI_low"])`–`r fmt(auc_ci["GLM", "CI_high"])`) and `r fmt(auc_ci["GAM", "AUC"])` (`r fmt(auc_ci["GAM", "CI_low"])`–`r fmt(auc_ci["GAM", "CI_high"])`), and the Random Forest `r fmt(auc_ci["RF", "AUC"])` (`r fmt(auc_ci["RF", "CI_low"])`–`r fmt(auc_ci["RF", "CI_high"])`) (Table 5, Figure 5). The paired DeLong test gave p = `r fmt(roc_tests["GLM vs RF", "p_value"], 3)` for GLM vs RF, p = `r fmt(roc_tests["GAM vs RF", "p_value"], 3)` for GAM vs RF and p = `r fmt(roc_tests["GLM vs GAM", "p_value"], 3)` for GLM vs GAM: the GLM and GAM are indistinguishable, whereas the advantage of the GLM over the Random Forest is `r sig_txt(roc_tests["GLM vs RF", "p_value"])` at the 5 % level and that of the GAM is `r sig_txt(roc_tests["GAM vs RF", "p_value"])` (only `r sum(test_dat$pres)` test presences, hence the wide confidence intervals). The test TSS gives the same overall picture (GLM `r fmt(tst["GLM", "TSS"])`, GAM `r fmt(tst["GAM", "TSS"])`, RF `r fmt(tst["RF", "TSS"])`), whereas the Brier scores are very close (`r fmt(tst["GLM", "Brier"], 3)`, `r fmt(tst["GAM", "Brier"], 3)` and `r fmt(tst["RF", "Brier"], 3)`), so calibration hardly separates the algorithms. Figure 4 shows the drop of the Random Forest from training to validation and test, whereas the GLM and GAM stay at a similar level at the three stages. The ensemble had a test AUC of `r fmt(auc_ci["Ensemble", "AUC"])`, similar to the GLM and GAM, but its TSS-maximising threshold (`r fmt(ens_thr, 3)`) gave the lowest sensitivity (`r fmt(test_tab["Ensemble", "Sensitivity"])`) and the highest specificity (`r fmt(test_tab["Ensemble", "Specificity"])`), hence a lower test TSS (`r fmt(test_tab["Ensemble", "TSS"])`). All thresholds are far below 0.5 (`r fmt(min(thr), 2)`–`r fmt(max(thr), 2)`), which gives high sensitivity at the price of a moderate specificity: the test set contains `r conf["FP", "GLM"]` false presences against `r conf["TP", "GLM"]` correctly predicted presences for the GLM.
+
+```{r tab-cv, echo=SHOW_CODE}
+kable(cv_summary, row.names = FALSE,
+      caption = "**Table 4:** Cross-validation performance on the validation folds (mean +/- SD over 25 folds: 5-fold CV repeated 5 times). AUC, TSS, sensitivity, specificity, Kappa and Boyce: higher is better; Brier: lower is better. Thresholds maximise TSS on the out-of-fold predictions.")
+```
+
+```{r tab-test, echo=SHOW_CODE}
+tt <- data.frame(Model = all_names, Threshold = round(test_tab$Threshold, 3),
+                 AUC = sprintf("%.2f [%.2f-%.2f]", auc_ci$AUC, auc_ci$CI_low, auc_ci$CI_high),
+                 round(test_tab[, c("TSS", "Sensitivity", "Specificity", "Kappa", "Boyce", "Brier")], 2))
+kable(tt, row.names = FALSE,
+      caption = sprintf("**Table 5:** Performance on the independent hold-out test set (%d %% of sites, never used for selection, tuning or thresholding). AUC is given with its 95 %% DeLong confidence interval. The ensemble is the mean of the three models.", round(100 * TEST_FRAC)))
+```
+
+```{r fig-perf, echo=SHOW_CODE, fig.cap="**Figure 4:** Performance of each algorithm at three stages. Boxplots with grey dots are the 25 cross-validation folds (validation performance); triangles are the training (apparent) values and diamonds the independent test values. AUC, TSS and Boyce: higher is better; Brier score: lower is better. A large gap between the triangle and the box/diamond indicates over-fitting (here, Random Forest).", fig.height=5.5}
+metrics_ts$Stage <- factor(metrics_ts$Stage, levels = c("Training (apparent)", "Test (hold-out)"))
+perf_panel <- function(metric) {
+  ggplot() +
+    geom_boxplot(data = cv_metrics, aes(Model, .data[[metric]], fill = Model),
+                 alpha = 0.45, outlier.shape = NA, width = 0.55) +
+    geom_jitter(data = cv_metrics, aes(Model, .data[[metric]]),
+                width = 0.12, size = 0.8, alpha = 0.5, colour = "grey30") +
+    geom_point(data = metrics_ts, aes(Model, .data[[metric]], shape = Stage),
+               size = 3.4, fill = "white", stroke = 1.1) +
+    scale_fill_manual(values = model_cols, guide = "none") +
+    scale_shape_manual(values = c("Training (apparent)" = 24, "Test (hold-out)" = 23)) +
+    labs(x = NULL, y = metric) + theme_bw() + theme(legend.position = "none")
+}
+grid.arrange(perf_panel("AUC"), perf_panel("TSS"), perf_panel("Boyce"), perf_panel("Brier"), ncol = 2)
+```
+
+```{r fig-roc, echo=SHOW_CODE, fig.cap="**Figure 5:** Receiver operating characteristic (ROC) curves on the independent test set. The curve shows sensitivity (share of presences found) against 1 - specificity (share of absences wrongly predicted present) over all possible thresholds; the dashed diagonal is a random model. The closer a curve is to the top-left corner, the better the model discriminates; the area under the curve (AUC) is given in the legend.", fig.height=4.2}
+roc_lab  <- setNames(roc_test, sprintf("%s (AUC = %.2f)", all_names, auc_ci$AUC))
+ggroc(roc_lab, legacy.axes = TRUE, linewidth = 1) +
+  geom_abline(linetype = 2, colour = "grey50") +
+  scale_colour_manual(values = setNames(model_cols[all_names], names(roc_lab)), name = NULL) +
+  coord_equal() + theme_bw() + labs(x = "1 - specificity", y = "Sensitivity")
+```
+
+## **3.3 Response curves and differences between algorithms**
+
+The response curves (Figure 6) show how each algorithm relates the probability of occurrence to each predictor with the others held at their median. Because the GLM and GAM dropped `r paste(dropped_all, collapse = " and ")`, their curves are flat for these predictors, whereas the Random Forest still uses them. The GLM response to bio9 is hump-shaped (negative quadratic term) with an optimum at a bio9 value of `r fmt(curve_opt, 1)` (layer units), and the GAM estimates a smooth, data-driven shape (AIC retained its non-linear spline term). The Random Forest produces a step-like curve and, being able to use all three variables, is the only algorithm responding to `r paste(dropped_all, collapse = " and ")`. The ribbons (5–95 % of the 25 cross-validation curves) quantify how sensitive each curve is to the calibration sites: wide ribbons mark parts of the gradient with little support from the data.
+
+```{r fig-curves, echo=SHOW_CODE, fig.cap="**Figure 6:** Response curves of the three algorithms (rows) to the three predictors (columns). Each panel shows the probability of occurrence when the focal predictor varies over its sampled range and the two others are fixed at their training median. Lines: final model fitted on the training set; ribbons: 5-95 % range of the 25 cross-validation fits (uncertainty due to the calibration sites). A flat line means the predictor was not retained by that model. Predictors are in layer units.", fig.height=5.5}
+curve_final <- do.call(rbind, lapply(model_names, function(m) {
+  gg <- curve_grid[, vars, drop = FALSE]
+  p <- switch(m, GLM = predict(glm_final, newdata = gg, type = "response"),
+                 GAM = predict(gam_final, newdata = gg, type = "response"),
+                 RF  = predict(rf_final,  newdata = gg, type = "prob")[, "1"])
+  data.frame(curve_grid[, c("focal", "x")], Model = m, Prob = as.numeric(p))
+}))
+curve_cv <- do.call(rbind, lapply(model_names, function(m)
+  data.frame(curve_grid[, c("focal", "x")], Model = m,
+             lo = apply(curve_store[[m]], 1, quantile, probs = 0.05, na.rm = TRUE),
+             hi = apply(curve_store[[m]], 1, quantile, probs = 0.95, na.rm = TRUE))))
+curve_final$focal <- factor(curve_final$focal, levels = vars)
+curve_cv$focal    <- factor(curve_cv$focal,    levels = vars)
+ggplot() +
+  geom_ribbon(data = curve_cv, aes(x, ymin = lo, ymax = hi, fill = Model), alpha = 0.25) +
+  geom_line(data = curve_final, aes(x, Prob, colour = Model), linewidth = 1) +
+  scale_colour_manual(values = model_cols) + scale_fill_manual(values = model_cols) +
+  facet_grid(Model ~ focal, scales = "free_x") +
+  coord_cartesian(ylim = c(0, 1)) + theme_bw() + theme(legend.position = "none") +
+  labs(x = "Predictor value", y = "Probability of occurrence")
+```
+
+Figure 7 shows the present-day maps. The GLM and GAM maps are almost identical (r = `r fmt(map_cor["GLM", "GAM"], 3)`), whereas the Random Forest map differs more (r = `r fmt(map_cor["GLM", "RF"], 2)` with the GLM and `r fmt(map_cor["GAM", "RF"], 2)` with the GAM). After binarisation the three algorithms classify `r suit_now["GLM"]` % (GLM), `r suit_now["GAM"]` % (GAM) and `r suit_now["RF"]` % (RF) of the map as suitable, much more than the observed prevalence (`r fmt(100 * prev, 1)` %): the low max-TSS thresholds favour sensitivity and over-predict the suitable area, which is consistent with the many commission errors of Table 5. Because the GLM and GAM are nearly identical, the disagreement map of the ensemble (Figure 8) essentially shows where the Random Forest departs from the two regression models.
+
+```{r fig-maps, echo=SHOW_CODE, fig.cap="**Figure 7:** Present-day habitat suitability predicted by the three algorithms (columns). Top row: probability of occurrence (0-1, viridis scale). Bottom row: binary presence/absence maps obtained with the max-TSS threshold of each algorithm (green = suitable, grey = unsuitable). Red dots are the observed presences and small grey dots the observed absences. Models were refitted on all sites.", fig.width=9, fig.height=6}
+par(mfrow = c(2, 3), mar = c(2, 2, 2, 3))
+for (m in model_names) {                                     # row 1: probability maps
+  plot(maps_cont[[m]], col = viridis(100), range = c(0, 1), main = paste(m, "- probability"))
+  points(pres_xy, pch = 21, bg = "red", col = "white", cex = 0.7)
+}
+for (m in model_names) {                                     # row 2: binary maps
+  plot(maps_bin[[m]], col = c("grey92", "#2C7A4B"), breaks = c(-0.5, 0.5, 1.5), legend = FALSE,
+       main = sprintf("%s (threshold = %.2f)", m, thr[m]))
+  points(abs_xy, pch = 16, col = "grey40", cex = 0.3)
+  points(pres_xy, pch = 21, bg = "red", col = "white", cex = 0.7)
+}
+par(mfrow = c(1, 1))
+```
+
+```{r fig-ens, echo=SHOW_CODE, fig.cap="**Figure 8:** Present-day ensemble prediction. Left: mean probability of occurrence of GLM, GAM and RF (red dots = observed presences). Right: standard deviation among the three models, a measure of model-based uncertainty; high values (darker colours) are cells where the algorithms disagree.", fig.width=8, fig.height=4}
+par(mfrow = c(1, 2), mar = c(2, 2, 2, 3))
+plot(ens_mean, col = viridis(100), range = c(0, 1), main = "Ensemble mean (probability)")
+points(pres_xy, pch = 21, bg = "red", col = "white", cex = 0.7)
+plot(ens_sd, col = rev(magma(100)), main = "Disagreement between models (SD)")
+par(mfrow = c(1, 1))
+```
+
+## **3.4 Present vs future**
+
+All algorithms project a strong decline of suitable habitat (Table 6, Figures 9 and 10). The ensemble predicts a net change of `r chg("RCP 4.5", "Ensemble", "Net_change")` % of the present suitable area under RCP 4.5 and `r chg("RCP 8.5", "Ensemble", "Net_change")` % under RCP 8.5, with no gain (`r chg("RCP 4.5", "Ensemble", "Gain")` % and `r chg("RCP 8.5", "Ensemble", "Gain")` % of the map). Only `r chg("RCP 4.5", "Ensemble", "Stable")` % of the map stays suitable under RCP 4.5 and `r chg("RCP 8.5", "Ensemble", "Stable")` % under RCP 8.5. The GLM and GAM predict an almost complete loss and a complete loss (RCP 4.5: `r chg("RCP 4.5", "GLM", "Net_change")` % and `r chg("RCP 4.5", "GAM", "Net_change")` %; RCP 8.5: `r chg("RCP 8.5", "GLM", "Net_change")` % and `r chg("RCP 8.5", "GAM", "Net_change")` %), whereas the Random Forest is slightly less pessimistic: it retains `r chg("RCP 4.5", "RF", "Suitable_future")` % and `r chg("RCP 8.5", "RF", "Suitable_future")` % of the area as suitable (net change `r chg("RCP 4.5", "RF", "Net_change")` % and `r chg("RCP 8.5", "RF", "Net_change")` %) and is the only algorithm showing some gain (`r chg("RCP 4.5", "RF", "Gain")` % and `r chg("RCP 8.5", "RF", "Gain")` % of the map). The algorithms therefore agree on the sign and broadly on the magnitude of the change, and differ mostly in the small area that remains suitable. Importantly, `r fmt(extrap["RCP 4.5"], 1)` % (RCP 4.5) and `r fmt(extrap["RCP 8.5"], 1)` % (RCP 8.5) of the cells have at least one predictor outside the sampled range, so most of the projection is an extrapolation.
+
+```{r tab-change, echo=SHOW_CODE}
+kable(chg_tab, row.names = FALSE, col.names = c("Scenario", "Model", "Suitable now", "Suitable future", "Loss", "Gain", "Stable", "Net change"),
+      caption = "**Table 6:** Suitable area now and in 2070-2099 (% of mapped cells) with the same thresholds in both periods. Loss = suitable now, unsuitable in the future; Gain = the opposite; Stable = suitable in both. Net change = (gain - loss) / present suitable area, in %.")
+```
+
+```{r fig-future, echo=SHOW_CODE, fig.cap="**Figure 9:** Ensemble probability of occurrence of Carex ferruginea (mean of GLM, GAM and RF) for the present and for 2070-2099 under RCP 4.5 and RCP 8.5. All maps use the same 0-1 colour scale, so differences come from climate alone.", fig.width=9, fig.height=3.5}
+par(mfrow = c(1, 1 + length(scen_names)), mar = c(2, 2, 2, 3))
+plot(ens_mean, col = viridis(100), range = c(0, 1), main = "Present")
+for (s in scen_names)
+  plot(mean(fut_cont[[s]]), col = viridis(100), range = c(0, 1), main = scen_lab[s])
+par(mfrow = c(1, 1))
+```
+
+```{r fig-change, echo=SHOW_CODE, fig.cap="**Figure 10:** Change in the ensemble binary habitat map between the present and 2070-2099. Red = loss (suitable now, unsuitable in the future), blue = gain, green = stable suitable, grey = never suitable. The ensemble threshold is the same in both periods.", fig.width=8, fig.height=3.8}
+chg_cols <- c("grey92", "#B2182B", "#2166AC", "#2C7A4B")
+par(mfrow = c(1, length(scen_names)), mar = c(2, 2, 2, 3))
+for (s in scen_names) {
+  code <- 2 * (mean(fut_cont[[s]]) >= ens_thr) + now_bin[["Ensemble"]]
+  plot(code, col = chg_cols, breaks = c(-0.5, 0.5, 1.5, 2.5, 3.5), legend = FALSE, main = scen_lab[s])
+  legend("bottomright", fill = chg_cols, cex = 0.8, bg = "white",
+         legend = c("never suitable", "loss", "gain", "stable"))
+}
+par(mfrow = c(1, 1))
+```
+
+# **4. Discussion**
+
+## **4.1 Predictors, performance and algorithm differences**
+
+Climate explains the distribution of *Carex ferruginea* better than chance [@infoflora2026; @guisan2000predictive]: the GLM and GAM reach a test AUC of `r fmt(auc_ci["GLM", "AUC"], 2)` and a cross-validated AUC of `r fmt(cvm["GLM", "AUC"], 2)`, which is "useful" on this scale [@elith2006novel; @allouche2006assessing; @guisan2000predictive]. Their TSS (test: `r fmt(tst["GLM", "TSS"], 2)`; cross-validation: `r fmt(cvm["GLM", "TSS"], 2)`) is around the usual 0.4 benchmark [@allouche2006assessing], although the explained deviance is modest (D² = `r fmt(D2["GLM"], 2)`) [@guisan2000predictive]. The test AUC is higher than the cross-validated one, so the cross-validated value is the more conservative estimate of performance (Section 4.3). The species is therefore only moderately predictable with climate alone, as expected for a climate-only model that ignores topography, soil, snow and land use [@thuiller2004effects; @engler2011climate; @guisan2000predictive]. A single temperature variable (bio9, mean temperature of the driest quarter) carries nearly all the signal and the AIC discarded isothermality and precipitation seasonality (Figure 3, Table 2) [@dormann2013collinearity; @guisan2000predictive]. Because the driest quarter is typically the cold season in the Alps [@engler2011climate], this result is consistent with a species limited by winter cold or snow-related conditions [@infoflora2026; @engler2011climate] and fits the hump-shaped response in Figure 6, with a response restricted to a part of the temperature gradient [@guisan2000predictive; @thuiller2004effects]. This supports H1.
+
+The Random Forest over-fits strongly: it is almost perfect on the training data (AUC `r fmt(trn["RF", "AUC"], 2)`) but has the lowest validation and test performance (Figures 4 and 5) [@breiman2001random; @dormann2013collinearity; @elith2006novel; @roberts2017cross], whereas the GLM and GAM behave similarly on all three stages and are indistinguishable from each other [@guisan2000predictive; @elith2006novel; @dormann2013collinearity]. This is the expected bias–variance pattern with `r n_pres` presences [@elith2006novel; @peduzzi1996simulation; @dormann2013collinearity] and supports H2. Two caveats apply: the AUC difference between the GLM and the Random Forest on the test set is `r sig_txt(roc_tests["GLM vs RF", "p_value"])` at 5 % (p = `r fmt(roc_tests["GLM vs RF", "p_value"], 3)`) but rests on only `r sum(test_dat$pres)` test presences, so the confidence intervals of the AUC are wide (Table 5), and the gain in flexibility offered by the GAM was not needed here [@elith2006novel; @dormann2013collinearity]. The ensemble did not outperform the best single models in AUC (`r fmt(auc_ci["Ensemble", "AUC"], 2)` vs `r fmt(auc_ci["GLM", "AUC"], 2)`) and, at its threshold, was the most conservative model (sensitivity `r fmt(test_tab["Ensemble", "Sensitivity"], 2)`, specificity `r fmt(test_tab["Ensemble", "Specificity"], 2)`), so it brought no gain here; a lower threshold would be needed if missing a presence is costly [@allouche2006assessing; @guisan2013predicting; @araujo2007ensemble].
+
+The present-day maps over-predict the species: the binary maps classify `r min(suit_now)`–`r max(suit_now)` % of the area as suitable for the three algorithms and `r chg("RCP 4.5", "Ensemble", "Suitable_now")` % for the ensemble, while only `r fmt(100 * prev, 1)` % of the plots are occupied [@allouche2006assessing; @engler2011climate]. This is a direct consequence of the low thresholds needed at low prevalence [@allouche2006assessing; @guisan2013predicting]. Commission errors may also reflect real ecological processes, such as dispersal limitation, biotic exclusion or unsuitable non-climatic conditions that the model does not contain [@thuiller2004effects; @engler2011climate; @guisan2000predictive; @guisan2013predicting].
+
+## **4.2 Future habitat and answer to the hypotheses**
+
+All algorithms predict a large loss of suitable habitat, stronger under RCP 8.5 than under RCP 4.5 (ensemble net change `r chg("RCP 4.5", "Ensemble", "Net_change")` % vs `r chg("RCP 8.5", "Ensemble", "Net_change")` %), and almost no gain, which supports H3, in line with projections for other European mountain plants [@engler2011climate]. The algorithms differ mainly in the small area that remains suitable: the Random Forest keeps a little suitable area (`r chg("RCP 4.5", "RF", "Suitable_future")` % and `r chg("RCP 8.5", "RF", "Suitable_future")` % of the map) because it cannot extrapolate beyond the edge of the sampled data and simply repeats its edge values [@breiman2001random; @dormann2013collinearity], while the GLM and GAM extrapolate the fitted curve, which falls below the suitability threshold [@guisan2000predictive; @thuiller2004effects]. This difference is expected when most cells are outside the sampled range (`r fmt(extrap["RCP 4.5"], 0)` % and `r fmt(extrap["RCP 8.5"], 0)` %) [@thuiller2004effects; @dormann2013collinearity; @araujo2007ensemble]. The sign of the change is therefore robust, but the exact values are not: under RCP 8.5, where `r fmt(extrap["RCP 8.5"], 0)` % of the cells are outside the sampled climatic range, the complete loss predicted by the GLM, GAM and ensemble results from extrapolation and should be read as a direction rather than a precise figure [@thuiller2004effects; @engler2011climate].
+
+**Summary of the hypotheses:** H1 (temperature-driven, unimodal response, AUC \> 0.7): supported (bio9 is selected with a hump-shaped response; AUC `r fmt(cvm["GLM", "AUC"], 2)` in cross-validation and `r fmt(auc_ci["GLM", "AUC"], 2)` on the test set) [@infoflora2026; @guisan2000predictive; @elith2006novel; @allouche2006assessing; @engler2011climate]. H2 (GLM/GAM better than RF on independent data): supported: the GLM and GAM have a higher AUC than the Random Forest in cross-validation (`r fmt(cvm["GLM", "AUC"], 2)` and `r fmt(cvm["GAM", "AUC"], 2)` vs `r fmt(cvm["RF", "AUC"], 2)`) and on the test set (`r fmt(auc_ci["GLM", "AUC"], 2)` and `r fmt(auc_ci["GAM", "AUC"], 2)` vs `r fmt(auc_ci["RF", "AUC"], 2)`), the GLM-RF difference being `r sig_txt(roc_tests["GLM vs RF", "p_value"])` at 5 % [@peduzzi1996simulation; @elith2006novel; @dormann2013collinearity; @roberts2017cross]. H3 (loss of habitat, stronger under RCP 8.5): supported, with strong uncertainty on the size of the loss [@thuiller2004effects; @araujo2007ensemble; @moss2010next; @engler2011climate].
+
+## **4.3 Limitations**
+
+-   **Climate-only predictors:** The model describes the realised niche as a function of climate only; topography, soil, snow cover, land use and biotic interactions are not included, and bioclimatic variables are indirect proxies of what the plant experiences [@guisan2000predictive]. This limits the performance (moderate D² and TSS) and the causal interpretation of bio9 [@guisan2000predictive; @allouche2006assessing].
+-   **Few presences and a small test set:** Only `r n_pres` presences are available (`r sum(test_dat$pres)` in the test set), which gives wide confidence intervals (Table 5) and low power for comparing algorithms [@peduzzi1996simulation; @dormann2013collinearity]. It also limits the number of predictors to `r max_vars` [@peduzzi1996simulation; @dormann2013collinearity; @guisan2000predictive].
+-   **Non-independent validation:** The test set is a random split of the same survey, so spatial autocorrelation makes it only quasi-independent and the performance probably optimistic; a spatial-block cross-validation would be stricter [@roberts2017cross].
+-   **Extrapolation and niche conservatism:** Most future cells lie outside the sampled climatic range, and a projection assumes that the species keeps the same niche and can disperse and adapt [@thuiller2004effects; @engler2011climate]. The maps show where the climate will be suitable, not where the species will actually be [@guisan2013predicting; @thuiller2004effects; @engler2011climate]. Data from only one region may truncate the full niche and distort the response curves [@thuiller2004effects; @engler2011climate]. Climatic predictors are also indirect and may transfer less well in space and time than more direct ones [@guisan2000predictive; @thuiller2004effects; @dormann2013collinearity].
+-   **Scenarios:** Each future scenario is the mean of four regional climate models, so the spread between climate models is not part of the uncertainty shown [@moss2010next; @engler2011climate; @guisan2013predicting].
+-   **Observation errors:** Absences may include false absences (missed individuals, wrong visit date), and the threshold, chosen by maximising TSS, depends on the evaluation data and over-predicts at low prevalence [@allouche2006assessing; @guisan2013predicting; @elith2006novel].
+
+## **4.4 Recommendations for conservation actions**
+
+The results suggest that Carex ferruginea may become restricted to the coldest parts of the study area, with a potential near-complete loss of climatically suitable habitat by the end of the century, particularly under RCP 8.5. [@infoflora2026; @engler2011climate]. The following actions follow from the results and from their uncertainty:
+
+1.  **Prioritise potential refugia:** The few cells that may stay suitable (the "stable" cells of Figure 10: `r chg("RCP 4.5", "Ensemble", "Stable")` % of the map under RCP 4.5 and `r chg("RCP 8.5", "Ensemble", "Stable")` % under RCP 8.5 for the ensemble) should be seen as candidate refugia, to be checked in the field, and given priority for protection and for conservation monitoring, ideally using the cells where all three algorithms agree (low standard deviation in Figure 8) [@guisan2013predicting; @engler2011climate; @araujo2007ensemble].
+2.  **Monitor the warm edge of the range:** Permanent plots at the lower and warmer limit of the species would give early detection of range contraction and allow the projections to be validated [@guisan2013predicting; @engler2011climate].
+3.  **Reduce additional pressures where the species is most likely to persist:** for instance intensive grazing, trampling or infrastructure development in the predicted refugia and in the zone above them, so that climate change is not combined with other stressors, and keep upslope areas connected [@guisan2013predicting; @engler2011climate].
+4.  **Improve the models before management decisions:** Adding topographic, soil and snow variables, using a spatial-block validation and a larger set of climate models would refine the estimate of where the species can persist [@guisan2013predicting; @roberts2017cross; @guisan2000predictive]. Until then, the maps should be used to prioritise field surveys rather than as exact predictions [@guisan2013predicting].
+
+# **Code and data availability**
+For any researcher wishing to see the code and or reproduce it, you may consult the following Github repository: [repository](https://github.com/EnvinyatarTheRenewer)
+
+# **LLM usage**
+The authors recognize having used Claude (Anthropic) to improve the global manuscript readability and to troubleshoot some coding errors. They proofread this manuscript completely multiple times and take responsibility for its entire content.
+
+# **References**
+
+::: {#refs}
+:::
